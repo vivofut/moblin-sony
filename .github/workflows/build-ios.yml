@@ -72,6 +72,23 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             build 2>&1 | tee moblin-build.log
 
+      - name: Package unsigned iPhone app
+        run: |
+          app="build/Build/Products/Debug-iphoneos/Moblin.app"
+          test -f "$app/Info.plist"
+          mkdir -p package/Payload
+          ditto "$app" package/Payload/Moblin.app
+          ditto -c -k --keepParent package/Payload "$PWD/Moblin-Sony-USB-unsigned.ipa"
+          unzip -tq Moblin-Sony-USB-unsigned.ipa
+
+      - name: Save unsigned iPhone app
+        uses: actions/upload-artifact@v4
+        with:
+          name: Moblin-Sony-USB-unsigned
+          path: Moblin-Sony-USB-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Summarize build diagnostics
         if: always()
         run: |
