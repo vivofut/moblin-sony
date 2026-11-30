@@ -1,0 +1,37 @@
+name: Build Moblin iOS
+
+on:
+  push:
+    branches:
+      - sony-usb
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 60
+
+    steps:
+      - name: Download source code
+        uses: actions/checkout@v7
+
+      - name: Prepare configuration
+        run: |
+          cp User.template.xcconfig Config/User.xcconfig
+
+      - name: Check Xcode
+        run: xcodebuild -version
+
+      - name: Build Moblin
+        run: |
+          xcodebuild \
+            -project Moblin.xcodeproj \
+            -scheme Moblin \
+            -configuration Debug \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
