@@ -361,6 +361,8 @@ private final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrenc
     @Published private(set) var busy = false
     @Published private(set) var sessionOpen = false
     @Published private(set) var status = "Sin conexión"
+    @Published private(set) var preview: UIImage?
+    private var sonyReady = false
 
     func start() {
         guard !running else {
@@ -423,6 +425,8 @@ private final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrenc
         activeCamera = nil
         busy = false
         sessionOpen = false
+        sonyReady = false
+        preview = nil
         if let camera {
             if close {
                 camera.requestCloseSession()
@@ -507,6 +511,85 @@ private final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrenc
         }
     }
 
+    func requestPreview() {
+        guard sessionOpen, !busy, activeCamera != nil else {
+            return
+        }
+        let id = UUID()
+        requestId = id
+        busy = true
+        preview = nil
+        let steps: [(UInt16, [UInt32], String)] = [
+            (0x9201, [1, 0, 0], "Sony conexión 1"),
+            (0x9201, [2, 0, 0], "Sony conexión 2"),
+            (0x9202, [300, 1], "Sony información"),
+            (0x9201, [3, 0, 0], "Sony conexión 3"),
+        ]
+        runPreviewStep(sonyReady ? steps.count : 0, steps: steps, id: id)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in
+            guard let self, self.requestId == id, self.busy else {
+                return
+            }
+            self.releaseCamera()
+            self.status = "Tiempo de espera agotado. Abre otra vez la conexión USB."
+        }
+    }
+
+    private func runPreviewStep(_ index: Int, steps: [(UInt16, [UInt32], String)], id: UUID) {
+        guard requestId == id, let camera = activeCamera, sessionOpen else {
+            return
+        }
+        let isFrame = index == steps.count
+        let step = isFrame ? (UInt16(0x1009), [UInt32(0xFFFFC002)], "Imagen Sony") : steps[index]
+        status = "\(step.2)…"
+        var command = Data()
+        func appendLE<T: FixedWidthInteger>(_ value: T) {
+            var little = value.littleEndian
+            withUnsafeBytes(of: &little) { command.append(contentsOf: $0) }
+        }
+        appendLE(UInt32(12 + step.1.count * 4))
+        appendLE(UInt16(1))
+        appendLE(step.0)
+        appendLE(UInt32(0))
+        for parameter in step.1 {
+            appendLE(parameter)
+        }
+        camera.requestSendPTPCommand(command, outData: nil) { [weak self] data, response, error in
+            let failure = error?.localizedDescription
+            DispatchQueue.main.async {
+                guard let self, self.requestId == id else {
+                    return
+                }
+                let bytes = Array(response.prefix(12))
+                let code = bytes.count >= 8 ? UInt16(bytes[6]) | (UInt16(bytes[7]) << 8) : 0
+                guard failure == nil, bytes.count >= 12, bytes[4] == 3, bytes[5] == 0, code == 0x2001 else {
+                    self.busy = false
+                    self.status = "\(step.2): \(failure ?? String(format: "PTP 0x%04X", code)); \(data.count) bytes."
+                    return
+                }
+                if !isFrame {
+                    if index + 1 == steps.count {
+                        self.sonyReady = true
+                    }
+                    self.runPreviewStep(index + 1, steps: steps, id: id)
+                    return
+                }
+                self.busy = false
+                // The camera may prefix its JPEG with vendor-specific metadata.
+                if let start = data.range(of: Data([0xFF, 0xD8, 0xFF])),
+                   let end = data.range(of: Data([0xFF, 0xD9]), options: .backwards),
+                   end.lowerBound > start.lowerBound,
+                   let image = UIImage(data: data.subdata(in: start.lowerBound ..< end.upperBound))
+                {
+                    self.preview = image
+                    self.status = "Imagen recibida: \(Int(image.size.width)) × \(Int(image.size.height)); \(data.count) bytes."
+                } else {
+                    self.status = "Datos recibidos: \(data.count) bytes. No se encontró una imagen JPEG válida."
+                }
+            }
+        }
+    }
+
     func deviceDidBecomeReady(withCompleteContentCatalog device: ICCameraDevice) {}
     func cameraDevice(_ camera: ICCameraDevice, didAdd items: [ICCameraItem]) {}
     func cameraDevice(_ camera: ICCameraDevice, didRemove items: [ICCameraItem]) {}
@@ -551,9 +634,20 @@ private struct SonyUsbDiscoveryView: View {
                     Text(verbatim: "Probar comunicación")
                 }
                 .disabled(!discovery.sessionOpen || discovery.busy)
+                Button {
+                    discovery.requestPreview()
+                } label: {
+                    Text(verbatim: "Solicitar imagen Sony")
+                }
+                .disabled(!discovery.sessionOpen || discovery.busy)
                 Text(verbatim: discovery.status)
+                if let preview = discovery.preview {
+                    Image(uiImage: preview)
+                        .resizable()
+                        .scaledToFit()
+                }
             } footer: {
-                Text(verbatim: "Prueba de comunicación USB. Conecta una cámara Sony en modo PC remoto. No graba ni transmite vídeo.")
+                Text(verbatim: "Prueba de imagen USB. Conecta la Sony en modo PC remoto y vídeo. Solicita un fotograma de previsualización; no dispara ni graba.")
             }
         }
         .navigationTitle(Text(verbatim: "Sony USB"))
