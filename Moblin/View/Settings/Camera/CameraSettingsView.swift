@@ -1,5 +1,8 @@
 import PhotosUI
 import SwiftUI
+#if os(iOS) && !targetEnvironment(macCatalyst)
+@preconcurrency import ImageCaptureCore
+#endif
 
 struct CustomLutView: View {
     @EnvironmentObject var model: Model
@@ -254,6 +257,16 @@ struct CameraSettingsView: View {
 
     var body: some View {
         Form {
+            #if os(iOS) && !targetEnvironment(macCatalyst)
+            Section {
+                NavigationLink {
+                    SonyUsbDiscoveryView()
+                } label: {
+                    Text(verbatim: "Sony USB (prueba)")
+                }
+                .disabled(model.isLive || model.isRecording)
+            }
+            #endif
             if stream !== fallbackStream {
                 ShortcutSectionView {
                     NavigationLink {
@@ -333,3 +346,86 @@ struct CameraSettingsView: View {
         .navigationTitle("Camera")
     }
 }
+
+#if os(iOS) && !targetEnvironment(macCatalyst)
+@MainActor
+private final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDeviceBrowserDelegate {
+    private let browser = ICDeviceBrowser()
+    @Published private(set) var names: [String] = []
+    @Published private(set) var running = false
+
+    func start() {
+        guard !running else {
+            return
+        }
+        names = []
+        browser.delegate = self
+        browser.browsedDeviceTypeMask = .camera
+        running = true
+        browser.start()
+    }
+
+    func stop() {
+        browser.stop()
+        browser.delegate = nil
+        running = false
+        names = []
+    }
+
+    func deviceBrowser(_ browser: ICDeviceBrowser, didAdd device: ICDevice, moreComing: Bool) {
+        refresh(browser)
+    }
+
+    func deviceBrowser(_ browser: ICDeviceBrowser, didRemove device: ICDevice, moreComing: Bool) {
+        refresh(browser)
+    }
+
+    func deviceBrowserDidEnumerateLocalDevices(_ browser: ICDeviceBrowser) {
+        refresh(browser)
+    }
+
+    private func refresh(_ browser: ICDeviceBrowser) {
+        guard running else {
+            return
+        }
+        names = (browser.devices ?? []).compactMap { device in
+            guard device is ICCameraDevice else {
+                return nil
+            }
+            return device.name
+        }.sorted()
+    }
+}
+
+private struct SonyUsbDiscoveryView: View {
+    @StateObject private var discovery = SonyUsbDiscovery()
+
+    var body: some View {
+        Form {
+            Section {
+                Button {
+                    if discovery.running {
+                        discovery.stop()
+                    } else {
+                        discovery.start()
+                    }
+                } label: {
+                    Text(verbatim: discovery.running ? "Detener búsqueda" : "Buscar cámaras USB")
+                }
+                if discovery.running, discovery.names.isEmpty {
+                    Text(verbatim: "Buscando cámaras…")
+                }
+                ForEach(Array(discovery.names.enumerated()), id: \.offset) { _, name in
+                    Text(verbatim: name)
+                }
+            } footer: {
+                Text(verbatim: "Prueba de detección. Conecta la Sony en modo PC remoto. No transmite vídeo.")
+            }
+        }
+        .navigationTitle(Text(verbatim: "Sony USB"))
+        .onDisappear {
+            discovery.stop()
+        }
+    }
+}
+#endif
