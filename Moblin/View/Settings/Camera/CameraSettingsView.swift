@@ -376,11 +376,7 @@ private final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrenc
         refresh(browser)
     }
 
-    func deviceBrowser(_ browser: ICDeviceBrowser, didRemove device: ICDevice, moreComing: Bool) {
-        refresh(browser)
-    }
-
-    func deviceBrowserDidEnumerateLocalDevices(_ browser: ICDeviceBrowser) {
+    func deviceBrowser(_ browser: ICDeviceBrowser, didRemove device: ICDevice, moreGoing: Bool) {
         refresh(browser)
     }
 
