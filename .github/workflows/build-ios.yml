@@ -24,6 +24,32 @@ jobs:
       - name: Check Xcode
         run: xcodebuild -version
 
+      - name: Resolve Swift packages
+        run: |
+          xcodebuild \
+            -resolvePackageDependencies \
+            -project Moblin.xcodeproj \
+            -scheme Moblin \
+            -derivedDataPath build
+
+      - name: Patch VRMKit Swift compatibility
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path("build/SourcePackages/checkouts/VRMKit/Sources/VRMRealityKit/Loading/GLTFSceneBuilder.swift")
+          old = "        let skeleton = try mesh.skinIndex.map { try skeleton(withSkinIndex: $0) }"
+          new = """        let skeleton: MeshResource.Skeleton?
+                  if let skinIndex = mesh.skinIndex {
+                      skeleton = try self.skeleton(withSkinIndex: skinIndex)
+                  } else {
+                      skeleton = nil
+                  }"""
+          text = path.read_text()
+          if text.count(old) != 1:
+              raise SystemExit("VRMKit source changed; review compatibility patch")
+          path.write_text(text.replace(old, new))
+          PY
+
       - name: Build Moblin
         run: |
           xcodebuild \
@@ -32,6 +58,7 @@ jobs:
             -configuration Debug \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
+            -disableAutomaticPackageResolution \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             build
