@@ -47,7 +47,13 @@ jobs:
           text = path.read_text()
           if text.count(old) != 1:
               raise SystemExit("VRMKit source changed; review compatibility patch")
-          path.write_text(text.replace(old, new))
+          import stat
+          original_mode = path.stat().st_mode
+          path.chmod(original_mode | stat.S_IWUSR)
+          try:
+              path.write_text(text.replace(old, new))
+          finally:
+              path.chmod(original_mode)
           PY
 
       - name: Build Moblin
