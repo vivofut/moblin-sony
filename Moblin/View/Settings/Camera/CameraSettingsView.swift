@@ -349,16 +349,26 @@ struct CameraSettingsView: View {
 
 #if os(iOS) && !targetEnvironment(macCatalyst)
 @MainActor
-private final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDeviceBrowserDelegate {
+private final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDeviceBrowserDelegate,
+    @preconcurrency ICCameraDeviceDelegate
+{
     private let browser = ICDeviceBrowser()
+    private var cameras: [ICCameraDevice] = []
+    private var activeCamera: ICCameraDevice?
+    private var requestId = UUID()
     @Published private(set) var names: [String] = []
     @Published private(set) var running = false
+    @Published private(set) var busy = false
+    @Published private(set) var sessionOpen = false
+    @Published private(set) var status = "Sin conexión"
 
     func start() {
         guard !running else {
             return
         }
+        cameras = []
         names = []
+        status = "Buscando cámaras…"
         browser.delegate = self
         browser.browsedDeviceTypeMask = .camera
         running = true
@@ -366,31 +376,149 @@ private final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrenc
     }
 
     func stop() {
+        running = false
+        releaseCamera()
         browser.stop()
         browser.delegate = nil
-        running = false
+        cameras = []
         names = []
+        status = "Búsqueda detenida"
     }
 
     func deviceBrowser(_ browser: ICDeviceBrowser, didAdd device: ICDevice, moreComing: Bool) {
-        refresh(browser)
+        guard running, let camera = device as? ICCameraDevice else {
+            return
+        }
+        if !cameras.contains(where: { $0 === camera }) {
+            cameras.append(camera)
+        }
+        updateNames()
     }
 
     func deviceBrowser(_ browser: ICDeviceBrowser, didRemove device: ICDevice, moreGoing: Bool) {
-        refresh(browser)
+        removeCamera(device)
     }
 
-    private func refresh(_ browser: ICDeviceBrowser) {
+    private func updateNames() {
+        names = cameras.map { $0.name ?? "Cámara USB" }
+        if activeCamera == nil {
+            status = names.isEmpty ? "Buscando cámaras…" : "Cámara detectada"
+        }
+    }
+
+    private func removeCamera(_ device: ICDevice) {
         guard running else {
             return
         }
-        names = (browser.devices ?? []).compactMap { device in
-            guard device is ICCameraDevice else {
-                return nil
-            }
-            return device.name
-        }.sorted()
+        cameras.removeAll { $0 === device }
+        if activeCamera === device {
+            releaseCamera(close: false)
+        }
+        updateNames()
     }
+
+    private func releaseCamera(close: Bool = true) {
+        requestId = UUID()
+        let camera = activeCamera
+        activeCamera = nil
+        busy = false
+        sessionOpen = false
+        if let camera {
+            if close {
+                camera.requestCloseSession()
+            }
+            camera.delegate = nil
+        }
+    }
+
+    func openSession() {
+        guard running, !busy, activeCamera == nil, cameras.count == 1, let camera = cameras.first else {
+            return
+        }
+        activeCamera = camera
+        camera.delegate = self
+        busy = true
+        status = "Abriendo conexión…"
+        camera.requestOpenSession()
+    }
+
+    func device(_ device: ICDevice, didOpenSessionWithError error: (any Error)?) {
+        guard activeCamera === device else {
+            return
+        }
+        busy = false
+        if let error {
+            releaseCamera(close: false)
+            status = "No se pudo abrir la conexión: \(error.localizedDescription)"
+        } else {
+            sessionOpen = true
+            status = "Conexión abierta. Pulsa Probar comunicación."
+        }
+    }
+
+    func device(_ device: ICDevice, didCloseSessionWithError error: (any Error)?) {
+        guard activeCamera === device else {
+            return
+        }
+        releaseCamera(close: false)
+        status = error.map { "Conexión cerrada: \($0.localizedDescription)" } ?? "Conexión cerrada"
+    }
+
+    func didRemove(_ device: ICDevice) {
+        removeCamera(device)
+    }
+
+    func testCommunication() {
+        guard let camera = activeCamera, sessionOpen, !busy else {
+            return
+        }
+        guard camera.capabilities.contains(ICDeviceCapability.cameraDeviceCanAcceptPTPCommands.rawValue) else {
+            status = "iOS no anuncia compatibilidad con comandos PTP."
+            return
+        }
+        // Standard PTP GetDeviceInfo: 12-byte command, no parameters or outgoing data.
+        let command = Data([12, 0, 0, 0, 1, 0, 1, 16, 0, 0, 0, 0])
+        let id = UUID()
+        requestId = id
+        busy = true
+        status = "Consultando información de la cámara…"
+        camera.requestSendPTPCommand(command, outData: nil) { [weak self] data, response, error in
+            let failure = error?.localizedDescription
+            DispatchQueue.main.async {
+                guard let self, self.requestId == id else {
+                    return
+                }
+                self.busy = false
+                if let failure {
+                    self.status = "Error PTP: \(failure)"
+                } else if response.count >= 12 {
+                    let bytes = Array(response.prefix(12))
+                    let code = UInt16(bytes[6]) | (UInt16(bytes[7]) << 8)
+                    let type = UInt16(bytes[4]) | (UInt16(bytes[5]) << 8)
+                    if type == 3, code == 0x2001, !data.isEmpty {
+                        self.status = "Comunicación PTP correcta: \(data.count) bytes recibidos."
+                    } else {
+                        self.status = "Respuesta PTP \(String(format: "0x%04X", code)); \(data.count) bytes."
+                    }
+                } else {
+                    self.status = "Respuesta PTP incompleta: \(response.count) bytes; datos: \(data.count)."
+                }
+            }
+        }
+    }
+
+    func deviceDidBecomeReady(withCompleteContentCatalog device: ICCameraDevice) {}
+    func cameraDevice(_ camera: ICCameraDevice, didAdd items: [ICCameraItem]) {}
+    func cameraDevice(_ camera: ICCameraDevice, didRemove items: [ICCameraItem]) {}
+    func cameraDevice(_ camera: ICCameraDevice, didRenameItems items: [ICCameraItem]) {}
+    func cameraDeviceDidChangeCapability(_ camera: ICCameraDevice) {}
+    func cameraDeviceDidRemoveAccessRestriction(_ device: ICDevice) {}
+    func cameraDeviceDidEnableAccessRestriction(_ device: ICDevice) {}
+    func cameraDevice(_ camera: ICCameraDevice, didReceiveThumbnail thumbnail: CGImage?,
+                      for item: ICCameraItem, error: (any Error)?) {}
+    func cameraDevice(_ camera: ICCameraDevice, didReceiveMetadata metadata: [AnyHashable: Any]?,
+                      for item: ICCameraItem, error: (any Error)?) {}
+    func cameraDevice(_ camera: ICCameraDevice, didReceivePTPEvent eventData: Data) {}
 }
 
 private struct SonyUsbDiscoveryView: View {
@@ -408,14 +536,24 @@ private struct SonyUsbDiscoveryView: View {
                 } label: {
                     Text(verbatim: discovery.running ? "Detener búsqueda" : "Buscar cámaras USB")
                 }
-                if discovery.running, discovery.names.isEmpty {
-                    Text(verbatim: "Buscando cámaras…")
-                }
                 ForEach(Array(discovery.names.enumerated()), id: \.offset) { _, name in
                     Text(verbatim: name)
                 }
+                Button {
+                    discovery.openSession()
+                } label: {
+                    Text(verbatim: "Abrir conexión USB")
+                }
+                .disabled(discovery.names.count != 1 || discovery.busy || discovery.sessionOpen)
+                Button {
+                    discovery.testCommunication()
+                } label: {
+                    Text(verbatim: "Probar comunicación")
+                }
+                .disabled(!discovery.sessionOpen || discovery.busy)
+                Text(verbatim: discovery.status)
             } footer: {
-                Text(verbatim: "Prueba de detección. Conecta la Sony en modo PC remoto. No transmite vídeo.")
+                Text(verbatim: "Prueba de comunicación USB. Conecta una cámara Sony en modo PC remoto. No graba ni transmite vídeo.")
             }
         }
         .navigationTitle(Text(verbatim: "Sony USB"))
