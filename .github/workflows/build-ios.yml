@@ -11,7 +11,7 @@ permissions:
 jobs:
   build:
     runs-on: macos-26-intel
-    timeout-minutes: 60
+    timeout-minutes: 90
 
     steps:
       - name: Download source code
@@ -57,7 +57,10 @@ jobs:
           PY
 
       - name: Build Moblin
+        timeout-minutes: 70
         run: |
+          set -o pipefail
+          df -h
           xcodebuild \
             -project Moblin.xcodeproj \
             -scheme Moblin \
@@ -67,4 +70,25 @@ jobs:
             -disableAutomaticPackageResolution \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            build
+            build 2>&1 | tee moblin-build.log
+
+      - name: Summarize build diagnostics
+        if: always()
+        run: |
+          if [ -f moblin-build.log ]; then
+            {
+              echo '### Moblin build diagnostics'
+              echo '~~~text'
+              grep -Ei 'error:|fatal error|BUILD FAILED|BUILD SUCCEEDED|No space left|Killed|timed out' moblin-build.log | tail -n 60 || true
+              echo '~~~'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Save build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: moblin-build-log
+          path: moblin-build.log
+          if-no-files-found: warn
+          retention-days: 7
