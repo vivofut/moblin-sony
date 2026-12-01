@@ -362,7 +362,18 @@ private final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrenc
     @Published private(set) var sessionOpen = false
     @Published private(set) var status = "Sin conexión"
     @Published private(set) var preview: UIImage?
+    @Published private(set) var liveRunning = false
+    @Published private(set) var liveFPS = 0.0
+    @Published private(set) var liveFrames = 0
+    private var liveId = UUID()
+    private var liveWindowStart = 0.0
+    private var liveWindowFrames = 0
+    private var liveFailures = 0
+    private let liveMinInterval = 0.05 // Initial diagnostic limit: 20 requests per second.
     private var previewStep = 0
+    var canStartLive: Bool {
+        sessionOpen && !busy && !liveRunning && previewStep == previewSteps.count - 1
+    }
     private let previewSteps: [(UInt16, [UInt32], String)] = [
         (0x9201, [1, 0, 0], "Conexión Sony 1/3"),
         (0x9201, [2, 0, 0], "Conexión Sony 2/3"),
@@ -436,6 +447,9 @@ private final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrenc
 
     private func releaseCamera(close: Bool = true) {
         requestId = UUID()
+        liveId = UUID()
+        liveRunning = false
+        liveFPS = 0
         let camera = activeCamera
         activeCamera = nil
         busy = false
@@ -489,7 +503,7 @@ private final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrenc
     }
 
     func testCommunication() {
-        guard let camera = activeCamera, sessionOpen, !busy else {
+        guard let camera = activeCamera, sessionOpen, !busy, !liveRunning else {
             return
         }
         guard camera.capabilities.contains(ICDeviceCapability.cameraDeviceCanAcceptPTPCommands.rawValue) else {
@@ -528,7 +542,7 @@ private final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrenc
     }
 
     func requestPreview() {
-        guard sessionOpen, !busy, let camera = activeCamera,
+        guard sessionOpen, !busy, !liveRunning, let camera = activeCamera,
               camera.capabilities.contains(ICDeviceCapability.cameraDeviceCanAcceptPTPCommands.rawValue)
         else {
             return
@@ -575,15 +589,7 @@ private final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrenc
                     self.status = "\(result) Pulsa el siguiente paso."
                     return
                 }
-                if data.count <= 16_000_000,
-                   let start = data.range(of: Data([0xFF, 0xD8, 0xFF])),
-                   let end = data.range(of: Data([0xFF, 0xD9]), options: .backwards),
-                   end.lowerBound > start.lowerBound,
-                   let image = UIImage(data: data.subdata(in: start.lowerBound ..< end.upperBound)),
-                   image.size.width.isFinite, image.size.height.isFinite,
-                   image.size.width > 0, image.size.width <= 8192,
-                   image.size.height > 0, image.size.height <= 8192
-                {
+                if let image = Self.decodePreview(data) {
                     self.preview = image
                     self.status = "Imagen recibida: \(Int(image.size.width)) × \(Int(image.size.height)); \(data.count) bytes."
                 } else {
@@ -598,6 +604,118 @@ private final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrenc
             }
             self.status = "Sin respuesta a \(step.2). Detén la búsqueda antes de reintentar."
             self.recordDiagnostic(self.status)
+        }
+    }
+
+    private static func decodePreview(_ data: Data) -> UIImage? {
+        guard data.count <= 16_000_000,
+              let start = data.range(of: Data([0xFF, 0xD8, 0xFF])),
+              let end = data.range(of: Data([0xFF, 0xD9]), options: .backwards),
+              end.lowerBound > start.lowerBound,
+              let image = UIImage(data: data.subdata(in: start.lowerBound ..< end.upperBound)),
+              image.size.width.isFinite, image.size.height.isFinite,
+              image.size.width > 0, image.size.width <= 8192,
+              image.size.height > 0, image.size.height <= 8192
+        else {
+            return nil
+        }
+        return image
+    }
+
+    func startLive() {
+        guard canStartLive, let camera = activeCamera,
+              camera.capabilities.contains(ICDeviceCapability.cameraDeviceCanAcceptPTPCommands.rawValue)
+        else {
+            return
+        }
+        liveId = UUID()
+        liveRunning = true
+        liveFPS = 0
+        liveFrames = 0
+        liveWindowFrames = 0
+        liveFailures = 0
+        liveWindowStart = ProcessInfo.processInfo.systemUptime
+        status = "Iniciando vídeo Sony…"
+        recordDiagnostic("V5: inicio de vídeo Sony USB.")
+        requestLiveFrame(liveId)
+    }
+
+    func stopLive() {
+        guard liveRunning else { return }
+        finishLive("Vídeo detenido. \(liveFrames) fotogramas recibidos.")
+    }
+
+    private func finishLive(_ message: String) {
+        liveId = UUID()
+        liveRunning = false
+        liveFPS = 0
+        status = message
+        recordDiagnostic(message)
+        // If a USB command is still outstanding, keep busy until its callback.
+    }
+
+    private func scheduleLiveFrame(_ stream: UUID, after delay: Double) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.requestLiveFrame(stream)
+        }
+    }
+
+    private func requestLiveFrame(_ stream: UUID) {
+        guard liveRunning, liveId == stream, sessionOpen, !busy, let camera = activeCamera else {
+            return
+        }
+        let id = UUID()
+        requestId = id
+        busy = true
+        let sentAt = ProcessInfo.processInfo.systemUptime
+        // PTP GetObject(0xFFFFC002), the exact single-frame command validated in V4.
+        let command = Data([16, 0, 0, 0, 1, 0, 9, 16, 0, 0, 0, 0, 2, 192, 255, 255])
+        camera.requestSendPTPCommand(command, outData: nil) { @Sendable [weak self] data, response, error in
+            let failure = error?.localizedDescription
+            DispatchQueue.main.async {
+                guard let self, self.requestId == id else { return }
+                self.busy = false
+                guard self.liveRunning, self.liveId == stream else { return }
+                let bytes = Array(response.prefix(12))
+                let code = bytes.count >= 8 ? UInt16(bytes[6]) | (UInt16(bytes[7]) << 8) : 0
+                let valid = failure == nil && bytes.count >= 12 && bytes[4] == 3 && bytes[5] == 0
+                var retryDelay = self.liveMinInterval
+                if valid, code == 0x2001, let image = Self.decodePreview(data) {
+                    self.preview = image
+                    self.liveFrames += 1
+                    self.liveWindowFrames += 1
+                    self.liveFailures = 0
+                    self.status = "Vídeo Sony USB · \(Int(image.size.width)) × \(Int(image.size.height))"
+                } else if valid, (code == 0x200F || code == 0x2019 || code == 0x2001) {
+                    // Temporary no-frame / device-busy responses: retry at reduced frequency.
+                    self.liveFailures += 1
+                    retryDelay = 0.15
+                    if self.liveFailures >= 20 {
+                        self.finishLive("Sin imagen después de 20 intentos; PTP \(String(format: "0x%04X", code)).")
+                        return
+                    }
+                } else {
+                    self.finishLive("Vídeo detenido: \(failure ?? String(format: "PTP 0x%04X", code)).")
+                    return
+                }
+                let now = ProcessInfo.processInfo.systemUptime
+                let elapsed = now - self.liveWindowStart
+                if elapsed >= 1 {
+                    self.liveFPS = Double(self.liveWindowFrames) / elapsed
+                    self.liveWindowStart = now
+                    self.liveWindowFrames = 0
+                }
+                self.scheduleLiveFrame(stream, after: max(0.01, retryDelay - (now - sentAt)))
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self, self.requestId == id, self.busy else { return }
+            if self.liveRunning, self.liveId == stream {
+                self.finishLive("Sin respuesta USB. Detén la búsqueda y vuelve a conectar la Sony.")
+            } else {
+                self.status = "Comando USB pendiente. Detén la búsqueda antes de reintentar."
+                self.recordDiagnostic(self.status)
+            }
         }
     }
 
@@ -644,13 +762,25 @@ private struct SonyUsbDiscoveryView: View {
                 } label: {
                     Text(verbatim: "Probar comunicación")
                 }
-                .disabled(!discovery.sessionOpen || discovery.busy)
+                .disabled(!discovery.sessionOpen || discovery.busy || discovery.liveRunning)
                 Button {
                     discovery.requestPreview()
                 } label: {
                     Text(verbatim: discovery.nextPreviewStep)
                 }
-                .disabled(!discovery.sessionOpen || discovery.busy)
+                .disabled(!discovery.sessionOpen || discovery.busy || discovery.liveRunning)
+                Button {
+                    if discovery.liveRunning {
+                        discovery.stopLive()
+                    } else {
+                        discovery.startLive()
+                    }
+                } label: {
+                    Text(verbatim: discovery.liveRunning ? "Detener vídeo Sony" : "Iniciar vídeo Sony")
+                }
+                .disabled(!discovery.liveRunning && !discovery.canStartLive)
+                Text(verbatim: String(format: "FPS recibidos: %.1f · Fotogramas: %d", discovery.liveFPS, discovery.liveFrames))
+                    .monospacedDigit()
                 Text(verbatim: discovery.status)
                 Text(verbatim: "Último diagnóstico: \(discovery.lastDiagnostic)")
                     .font(.footnote)
@@ -660,7 +790,7 @@ private struct SonyUsbDiscoveryView: View {
                         .scaledToFit()
                 }
             } footer: {
-                Text(verbatim: "Diagnóstico V4: pulsa cada paso Sony por separado. Conecta la cámara en modo PC remoto y vídeo. No dispara ni graba.")
+                Text(verbatim: "Diagnóstico V5: completa los pasos Sony y pulsa Iniciar vídeo Sony. Previsualización experimental, hasta 20 solicitudes/s. No graba ni transmite.")
             }
         }
         .navigationTitle(Text(verbatim: "Sony USB"))
