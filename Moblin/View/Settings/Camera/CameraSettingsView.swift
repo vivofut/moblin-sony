@@ -364,7 +364,45 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
     private var bufferedRegistered = false
     private lazy var imageContext = CIContext(options: [.cacheIntermediates: false])
     @Published var bufferMilliseconds = 50
-    @Published var targetFPS = 20
+    @Published var targetFPS = 25
+    // Fixed mode is the proven V8 path. Adaptive mode is opt-in and resets at every start.
+    @Published var adaptiveFPS = false
+    @Published private(set) var effectiveTargetFPS = 25
+    private var windowMisses = 0
+    private var cleanWindows = 0
+    private var adaptationCooldown = 0
+
+    private func adjustAdaptiveRate(elapsed: Double) {
+        guard adaptiveFPS else { return }
+        let attempts = liveWindowFrames + windowMisses
+        guard attempts > 0 else { return }
+        let missRatio = Double(windowMisses) / Double(attempts)
+        let received = Double(liveWindowFrames) / elapsed
+        if missRatio >= 0.08 || received < Double(effectiveTargetFPS) * 0.85 || windowGapMs > 120 {
+            // Back off immediately, including during cooldown; never queue overlapping USB commands.
+            let newRate = max(20, effectiveTargetFPS - 1)
+            if newRate != effectiveTargetFPS { effectiveTargetFPS = newRate }
+            cleanWindows = 0
+            adaptationCooldown = 5
+            return
+        }
+        if adaptationCooldown > 0 {
+            adaptationCooldown -= 1
+            cleanWindows = 0
+            return
+        }
+        if missRatio <= 0.02 && received >= Double(effectiveTargetFPS) * 0.94 && windowGapMs <= 70 {
+            cleanWindows += 1
+            if cleanWindows >= 8 {
+                let newRate = min(30, effectiveTargetFPS + 1)
+                if newRate != effectiveTargetFPS { effectiveTargetFPS = newRate }
+                cleanWindows = 0
+                adaptationCooldown = 3
+            }
+        } else {
+            cleanWindows = 0
+        }
+    }
     @Published private(set) var temporaryMisses = 0
     @Published private(set) var longestGapMs = 0
     @Published private(set) var averageProcessingMs = 0.0
@@ -404,7 +442,9 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
     private var liveWindowStart = 0.0
     private var liveWindowFrames = 0
     private var liveFailures = 0
-    private var liveMinInterval: Double { 1.0 / Double(max(1, targetFPS)) }
+    private var liveMinInterval: Double {
+        1.0 / Double(max(1, adaptiveFPS ? effectiveTargetFPS : targetFPS))
+    }
     private var previewStep = 0
     var canStartLive: Bool {
         sessionOpen && !busy && !liveRunning && previewStep == previewSteps.count - 1
@@ -726,6 +766,11 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
         liveRunning = true
         liveFPS = 0
         liveFrames = 0
+        mainFrames = 0
+        effectiveTargetFPS = adaptiveFPS ? 25 : targetFPS
+        windowMisses = 0
+        cleanWindows = 0
+        adaptationCooldown = 0
         liveWindowFrames = 0
         liveFailures = 0
         temporaryMisses = 0
@@ -738,7 +783,7 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
         liveWindowStart = ProcessInfo.processInfo.systemUptime
         status = "Iniciando vídeo Sony…"
         registerMainBuffer()
-        recordDiagnostic("V8: inicio de vídeo Sony USB.")
+        recordDiagnostic("V9: inicio de vídeo Sony USB · \(adaptiveFPS ? "adaptativo" : "fijo") · \(effectiveTargetFPS) FPS.")
         requestLiveFrame(liveId)
     }
 
@@ -918,6 +963,7 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
                     // Temporary no-frame / device-busy responses: retry at reduced frequency.
                     self.liveFailures += 1
                     self.temporaryMisses += 1
+                    self.windowMisses += 1
                     // A single temporary busy response should not introduce a 150 ms freeze.
                     retryDelay = self.liveFailures <= 2 ? max(self.liveMinInterval, 0.05) : 0.15
                     if self.liveFailures >= 20 {
@@ -935,8 +981,10 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
                     self.longestGapMs = self.windowGapMs
                     self.averageProcessingMs = self.liveWindowFrames > 0
                         ? self.windowProcessing / Double(self.liveWindowFrames) : 0
+                    self.adjustAdaptiveRate(elapsed: elapsed)
                     self.liveWindowStart = now
                     self.liveWindowFrames = 0
+                    self.windowMisses = 0
                     self.windowGapMs = 0
                     self.windowProcessing = 0
                 }
@@ -975,12 +1023,14 @@ private struct SonyUsbDiscoveryView: View {
     var body: some View {
         Form {
             Section {
+                Toggle("FPS adaptativos (experimental)", isOn: $discovery.adaptiveFPS)
+                    .disabled(discovery.liveRunning || discovery.busy || discovery.autoConnecting)
                 Picker("FPS Sony", selection: $discovery.targetFPS) {
                     Text("20").tag(20)
                     Text("25").tag(25)
                     Text("30").tag(30)
                 }
-                .disabled(discovery.liveRunning || discovery.busy || discovery.autoConnecting)
+                .disabled(discovery.adaptiveFPS || discovery.liveRunning || discovery.busy || discovery.autoConnecting)
                 Picker("Búfer Sony", selection: $discovery.bufferMilliseconds) {
                     Text("50 ms").tag(50)
                     Text("150 ms").tag(150)
@@ -1048,6 +1098,10 @@ private struct SonyUsbDiscoveryView: View {
                     Text(verbatim: "Fotogramas enviados a Moblin: \(discovery.mainFrames)")
                         .monospacedDigit()
                 }
+                if discovery.liveRunning {
+                    Text(verbatim: "Objetivo actual: \(discovery.effectiveTargetFPS) FPS · \(discovery.adaptiveFPS ? "adaptativo" : "fijo")")
+                        .monospacedDigit()
+                }
                 Text(verbatim: String(format: "FPS recibidos: %.1f · Fotogramas: %d", discovery.liveFPS, discovery.liveFrames))
                     .monospacedDigit()
                 Text(verbatim: "Pausa máxima entre imágenes: \(discovery.longestGapMs) ms")
@@ -1065,7 +1119,7 @@ private struct SonyUsbDiscoveryView: View {
                         .scaledToFit()
                 }
             } footer: {
-                Text(verbatim: "Diagnóstico V8: procesamiento optimizado y medición de pausas. Configuración inicial: 20 FPS y 50 ms; 25/30 FPS experimentales. La vista del menú se actualiza a 10 FPS para reducir carga; la cámara principal no tiene ese límite.")
+                Text(verbatim: "Diagnóstico V9: modo fijo inicial de 25 FPS y 50 ms (configuración V8 probada). Modo adaptativo experimental de 20 a 30 FPS, desactivado por defecto. La vista del menú se actualiza a 10 FPS; la cámara principal no tiene ese límite.")
             }
         }
         .navigationTitle(Text(verbatim: "Sony USB"))
