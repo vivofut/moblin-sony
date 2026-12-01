@@ -413,6 +413,12 @@ extension Model {
         }
         streamOverlay.isFrontCameraSelected = false
         deactivateAllMediaPlayers()
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        if sonyUsb.mainSceneId == scene.id {
+            attachBufferedCamera(cameraId: SonyUsbDiscovery.sourceId, scene: scene, resolver: resolver)
+            return
+        }
+        #endif
         switch scene.videoSource.cameraPosition {
         case .back:
             attachCamera(scene: scene, position: .back, resolver: resolver)

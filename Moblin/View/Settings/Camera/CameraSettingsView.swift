@@ -1,6 +1,11 @@
 import PhotosUI
 import SwiftUI
 #if os(iOS) && !targetEnvironment(macCatalyst)
+#if canImport(CoreImage)
+import CoreImage
+#endif
+import CoreMedia
+import CoreVideo
 @preconcurrency import ImageCaptureCore
 #endif
 
@@ -260,7 +265,7 @@ struct CameraSettingsView: View {
             #if os(iOS) && !targetEnvironment(macCatalyst)
             Section {
                 NavigationLink {
-                    SonyUsbDiscoveryView()
+                    SonyUsbDiscoveryView(discovery: model.sonyUsb)
                 } label: {
                     Text(verbatim: "Sony USB (prueba)")
                 }
@@ -349,9 +354,16 @@ struct CameraSettingsView: View {
 
 #if os(iOS) && !targetEnvironment(macCatalyst)
 @MainActor
-private final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDeviceBrowserDelegate,
+final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDeviceBrowserDelegate,
     @preconcurrency ICCameraDeviceDelegate
 {
+    static let sourceId = UUID(uuidString: "D8D53719-19DA-4B36-A06A-3BEB33AAE010")!
+    @Published private(set) var mainSceneId: UUID?
+    @Published private(set) var mainFrames = 0
+    private weak var mainModel: Model?
+    private var bufferedRegistered = false
+    private lazy var imageContext = CIContext(options: [.cacheIntermediates: false])
+    private let bufferLatency = 0.15
     private let browser = ICDeviceBrowser()
     private var cameras: [ICCameraDevice] = []
     private var activeCamera: ICCameraDevice?
@@ -446,6 +458,7 @@ private final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrenc
     }
 
     private func releaseCamera(close: Bool = true) {
+        unregisterMainBuffer()
         requestId = UUID()
         liveId = UUID()
         liveRunning = false
@@ -636,7 +649,8 @@ private final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrenc
         liveFailures = 0
         liveWindowStart = ProcessInfo.processInfo.systemUptime
         status = "Iniciando vídeo Sony…"
-        recordDiagnostic("V5: inicio de vídeo Sony USB.")
+        registerMainBuffer()
+        recordDiagnostic("V6: inicio de vídeo Sony USB.")
         requestLiveFrame(liveId)
     }
 
@@ -649,9 +663,89 @@ private final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrenc
         liveId = UUID()
         liveRunning = false
         liveFPS = 0
+        unregisterMainBuffer()
         status = message
         recordDiagnostic(message)
         // If a USB command is still outstanding, keep busy until its callback.
+    }
+
+    func useAsMainCamera(model: Model) {
+        guard liveRunning, mainSceneId == nil, !model.isLive, !model.isRecording,
+              let scene = model.getSelectedScene(), model.media != nil
+        else { return }
+        mainModel = model
+        mainSceneId = scene.id
+        mainFrames = 0
+        registerMainBuffer()
+        model.attachCamera()
+        recordDiagnostic("V6: Sony seleccionada como cámara de la escena actual.")
+    }
+
+    func restoreSceneCamera() {
+        guard mainSceneId != nil else { return }
+        let model = mainModel
+        mainSceneId = nil
+        unregisterMainBuffer()
+        mainModel = nil
+        model?.attachCamera()
+        recordDiagnostic("V6: cámara original restaurada.")
+    }
+
+    private func registerMainBuffer() {
+        guard mainSceneId != nil, liveRunning, !bufferedRegistered, let media = mainModel?.media else {
+            return
+        }
+        media.addBufferedVideo(cameraId: Self.sourceId, name: "Sony USB", latency: bufferLatency)
+        bufferedRegistered = true
+    }
+
+    private func unregisterMainBuffer() {
+        guard bufferedRegistered else { return }
+        bufferedRegistered = false
+        mainModel?.media?.removeBufferedVideo(cameraId: Self.sourceId)
+    }
+
+    private func appendMainFrame(_ image: UIImage) {
+        guard bufferedRegistered, let media = mainModel?.media, let cgImage = image.cgImage else {
+            return
+        }
+        autoreleasepool {
+            let width = cgImage.width
+            let height = cgImage.height
+            guard width > 0, height > 0, width <= 8192, height <= 8192 else { return }
+            let attributes: [String: Any] = [
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+                kCVPixelBufferMetalCompatibilityKey as String: true,
+            ]
+            var pixelBuffer: CVPixelBuffer?
+            guard CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
+                                      attributes as CFDictionary, &pixelBuffer) == kCVReturnSuccess,
+                  let pixelBuffer
+            else { return }
+            imageContext.render(CIImage(cgImage: cgImage), to: pixelBuffer)
+            var format: CMVideoFormatDescription?
+            guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault,
+                                                                imageBuffer: pixelBuffer,
+                                                                formatDescriptionOut: &format) == noErr,
+                  let format
+            else { return }
+            var timing = CMSampleTimingInfo(
+                duration: .invalid,
+                presentationTimeStamp: currentPresentationTimeStamp()
+                    + CMTime(seconds: bufferLatency, preferredTimescale: 60000),
+                decodeTimeStamp: .invalid
+            )
+            var sampleBuffer: CMSampleBuffer?
+            guard CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault,
+                                                           imageBuffer: pixelBuffer,
+                                                           formatDescription: format,
+                                                           sampleTiming: &timing,
+                                                           sampleBufferOut: &sampleBuffer) == noErr,
+                  let sampleBuffer
+            else { return }
+            media.appendBufferedVideoSampleBuffer(cameraId: Self.sourceId, sampleBuffer: sampleBuffer)
+            mainFrames += 1
+        }
     }
 
     private func scheduleLiveFrame(_ stream: UUID, after delay: Double) {
@@ -683,6 +777,7 @@ private final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrenc
                 if valid, code == 0x2001, let image = Self.decodePreview(data) {
                     self.preview = image
                     self.liveFrames += 1
+                    self.appendMainFrame(image)
                     self.liveWindowFrames += 1
                     self.liveFailures = 0
                     self.status = "Vídeo Sony USB · \(Int(image.size.width)) × \(Int(image.size.height))"
@@ -734,7 +829,8 @@ private final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrenc
 }
 
 private struct SonyUsbDiscoveryView: View {
-    @StateObject private var discovery = SonyUsbDiscovery()
+    @EnvironmentObject private var model: Model
+    @ObservedObject var discovery: SonyUsbDiscovery
 
     var body: some View {
         Form {
@@ -779,6 +875,22 @@ private struct SonyUsbDiscoveryView: View {
                     Text(verbatim: discovery.liveRunning ? "Detener vídeo Sony" : "Iniciar vídeo Sony")
                 }
                 .disabled(!discovery.liveRunning && !discovery.canStartLive)
+                Button {
+                    if discovery.mainSceneId != nil {
+                        discovery.restoreSceneCamera()
+                    } else {
+                        discovery.useAsMainCamera(model: model)
+                    }
+                } label: {
+                    Text(verbatim: discovery.mainSceneId == nil
+                         ? "Usar Sony como cámara principal"
+                         : "Volver a cámara de la escena")
+                }
+                .disabled(discovery.mainSceneId == nil && (!discovery.liveRunning || model.isLive || model.isRecording))
+                if discovery.mainSceneId != nil {
+                    Text(verbatim: "Fotogramas enviados a Moblin: \(discovery.mainFrames)")
+                        .monospacedDigit()
+                }
                 Text(verbatim: String(format: "FPS recibidos: %.1f · Fotogramas: %d", discovery.liveFPS, discovery.liveFrames))
                     .monospacedDigit()
                 Text(verbatim: discovery.status)
@@ -790,12 +902,14 @@ private struct SonyUsbDiscoveryView: View {
                         .scaledToFit()
                 }
             } footer: {
-                Text(verbatim: "Diagnóstico V5: completa los pasos Sony y pulsa Iniciar vídeo Sony. Previsualización experimental, hasta 20 solicitudes/s. No graba ni transmite.")
+                Text(verbatim: "Diagnóstico V6: inicia vídeo Sony, luego usa Sony como cámara principal y cierra este menú. La escena original se conserva. Si se detiene el vídeo, restaura la cámara manualmente. Vídeo USB sin audio Sony; integración experimental.")
             }
         }
         .navigationTitle(Text(verbatim: "Sony USB"))
         .onDisappear {
-            discovery.stop()
+            if discovery.mainSceneId == nil {
+                discovery.stop()
+            }
         }
     }
 }

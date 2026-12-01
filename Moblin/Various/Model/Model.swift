@@ -588,6 +588,9 @@ final class Model: NSObject, ObservableObject {
     let moblink = Moblink()
     let ingests = Ingests()
     let videoSources = VideoSources()
+    #if os(iOS) && !targetEnvironment(macCatalyst)
+    let sonyUsb = SonyUsbDiscovery()
+    #endif
     let bitrate = Bitrate()
     let bonding = Bonding()
     var currentFps: Int?
