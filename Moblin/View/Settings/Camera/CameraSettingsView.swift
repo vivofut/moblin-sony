@@ -357,13 +357,18 @@ struct CameraSettingsView: View {
 final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDeviceBrowserDelegate,
     @preconcurrency ICCameraDeviceDelegate
 {
-    static let sourceId = UUID(uuidString: "D8D53719-19DA-4B36-A06A-3BEB33AAE010")!
+    static let sourceId = sonyUsbCameraId
     @Published private(set) var mainSceneId: UUID?
     @Published private(set) var mainFrames = 0
     private weak var mainModel: Model?
     private var bufferedRegistered = false
     private lazy var imageContext = CIContext(options: [.cacheIntermediates: false])
-    private let bufferLatency = 0.15
+    @Published var bufferMilliseconds = 50
+    @Published var targetFPS = 30
+    @Published private(set) var autoConnecting = false
+    private var autoId = UUID()
+    private var previousSource: SettingsCameraId?
+    private var bufferLatency: Double { Double(bufferMilliseconds) / 1000 }
     private let browser = ICDeviceBrowser()
     private var cameras: [ICCameraDevice] = []
     private var activeCamera: ICCameraDevice?
@@ -381,7 +386,7 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
     private var liveWindowStart = 0.0
     private var liveWindowFrames = 0
     private var liveFailures = 0
-    private let liveMinInterval = 0.05 // Initial diagnostic limit: 20 requests per second.
+    private var liveMinInterval: Double { 1.0 / Double(max(1, targetFPS)) }
     private var previewStep = 0
     var canStartLive: Bool {
         sessionOpen && !busy && !liveRunning && previewStep == previewSteps.count - 1
@@ -400,6 +405,57 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
     private func recordDiagnostic(_ message: String) {
         lastDiagnostic = message
         UserDefaults.standard.set(message, forKey: diagnosticKey)
+    }
+
+    func connectAutomatically() {
+        guard !autoConnecting, !liveRunning, !busy else { return }
+        autoConnecting = true
+        autoId = UUID()
+        let id = autoId
+        if !running { start() }
+        advanceAutomaticConnection()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+            guard let self, self.autoId == id, self.autoConnecting else { return }
+            self.cancelAutomaticConnection("Tiempo de conexión agotado. Detén la búsqueda y vuelve a intentar.")
+        }
+    }
+
+    private func cancelAutomaticConnection(_ message: String) {
+        autoId = UUID()
+        autoConnecting = false
+        status = message
+        recordDiagnostic(message)
+    }
+
+    private func advanceAutomaticConnection() {
+        guard autoConnecting, !busy, !liveRunning else { return }
+        if !sessionOpen {
+            if cameras.count == 1 { openSession() }
+            else if cameras.count > 1 { cancelAutomaticConnection("Conecta solo una cámara Sony.") }
+            return
+        }
+        guard let camera = activeCamera,
+              camera.capabilities.contains(ICDeviceCapability.cameraDeviceCanAcceptPTPCommands.rawValue)
+        else {
+            cancelAutomaticConnection("La cámara no admite comandos PTP.")
+            return
+        }
+        if canStartLive {
+            autoConnecting = false
+            startLive()
+        } else {
+            requestPreview()
+        }
+    }
+
+    private func scheduleAutomaticConnection() {
+        guard autoConnecting else { return }
+        let id = autoId
+        // Preserve the successful V4/V5 command ordering and allow time between commands.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            guard let self, self.autoId == id else { return }
+            self.advanceAutomaticConnection()
+        }
     }
 
     func start() {
@@ -433,6 +489,7 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
             cameras.append(camera)
         }
         updateNames()
+        scheduleAutomaticConnection()
     }
 
     func deviceBrowser(_ browser: ICDeviceBrowser, didRemove device: ICDevice, moreGoing: Bool) {
@@ -458,6 +515,8 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
     }
 
     private func releaseCamera(close: Bool = true) {
+        autoConnecting = false
+        autoId = UUID()
         unregisterMainBuffer()
         requestId = UUID()
         liveId = UUID()
@@ -500,6 +559,7 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
         } else {
             sessionOpen = true
             status = "Conexión abierta. Pulsa Probar comunicación."
+            scheduleAutomaticConnection()
         }
     }
 
@@ -529,7 +589,7 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
         requestId = id
         busy = true
         status = "Consultando información de la cámara…"
-        camera.requestSendPTPCommand(command, outData: nil) { [weak self] data, response, error in
+        camera.requestSendPTPCommand(command, outData: nil) { @Sendable [weak self] data, response, error in
             let failure = error?.localizedDescription
             DispatchQueue.main.async {
                 guard let self, self.requestId == id else {
@@ -594,12 +654,14 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
                 self.busy = false
                 guard failure == nil, bytes.count >= 12, bytes[4] == 3, bytes[5] == 0, code == 0x2001 else {
                     self.status = result
+                    if self.autoConnecting { self.cancelAutomaticConnection(result) }
                     return
                 }
                 if !isFrame {
                     self.previewStep = index + 1
                     self.nextPreviewStep = self.previewSteps[self.previewStep].2
                     self.status = "\(result) Pulsa el siguiente paso."
+                    self.scheduleAutomaticConnection()
                     return
                 }
                 if let image = Self.decodePreview(data) {
@@ -617,6 +679,7 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
             }
             self.status = "Sin respuesta a \(step.2). Detén la búsqueda antes de reintentar."
             self.recordDiagnostic(self.status)
+            if self.autoConnecting { self.cancelAutomaticConnection(self.status) }
         }
     }
 
@@ -650,7 +713,7 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
         liveWindowStart = ProcessInfo.processInfo.systemUptime
         status = "Iniciando vídeo Sony…"
         registerMainBuffer()
-        recordDiagnostic("V6: inicio de vídeo Sony USB.")
+        recordDiagnostic("V7: inicio de vídeo Sony USB.")
         requestLiveFrame(liveId)
     }
 
@@ -669,26 +732,41 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
         // If a USB command is still outstanding, keep busy until its callback.
     }
 
+    func prepareScene(model: Model, sceneId: UUID) {
+        mainModel = model
+        if mainSceneId == nil { mainFrames = 0 }
+        mainSceneId = sceneId
+        if liveRunning {
+            registerMainBuffer()
+        } else if !autoConnecting, !busy {
+            connectAutomatically()
+        }
+    }
+
     func useAsMainCamera(model: Model) {
-        guard liveRunning, mainSceneId == nil, !model.isLive, !model.isRecording,
+        guard !model.isLive, !model.isRecording,
               let scene = model.getSelectedScene(), model.media != nil
         else { return }
-        mainModel = model
-        mainSceneId = scene.id
-        mainFrames = 0
-        registerMainBuffer()
-        model.attachCamera()
-        recordDiagnostic("V6: Sony seleccionada como cámara de la escena actual.")
+        if !scene.videoSource.isSonyUSB {
+            previousSource = scene.toCameraId()
+            model.sceneSetCamera(scene: scene,
+                                 settingsCameraId: .external(id: Self.sourceId.uuidString, name: "Sony USB"))
+        } else {
+            prepareScene(model: model, sceneId: scene.id)
+        }
     }
 
     func restoreSceneCamera() {
-        guard mainSceneId != nil else { return }
-        let model = mainModel
+        guard let model = mainModel, !model.isLive, !model.isRecording else { return }
+        let oldId = mainSceneId
         mainSceneId = nil
-        unregisterMainBuffer()
+        if let scene = model.getSelectedScene(), scene.id == oldId, scene.videoSource.isSonyUSB {
+            model.sceneSetCamera(scene: scene, settingsCameraId: previousSource ?? .back(id: bestBackCameraId))
+        }
+        previousSource = nil
+        stop()
         mainModel = nil
-        model?.attachCamera()
-        recordDiagnostic("V6: cámara original restaurada.")
+        recordDiagnostic("V7: cámara original restaurada.")
     }
 
     private func registerMainBuffer() {
@@ -835,6 +913,22 @@ private struct SonyUsbDiscoveryView: View {
     var body: some View {
         Form {
             Section {
+                Picker("FPS Sony", selection: $discovery.targetFPS) {
+                    Text("20").tag(20)
+                    Text("30").tag(30)
+                }
+                .disabled(discovery.liveRunning || discovery.busy || discovery.autoConnecting)
+                Picker("Búfer Sony", selection: $discovery.bufferMilliseconds) {
+                    Text("50 ms").tag(50)
+                    Text("150 ms").tag(150)
+                }
+                .disabled(discovery.liveRunning || discovery.busy || discovery.autoConnecting)
+                Button {
+                    discovery.useAsMainCamera(model: model)
+                } label: {
+                    Text(verbatim: "Conectar Sony automáticamente")
+                }
+                .disabled(discovery.autoConnecting || discovery.busy || model.isLive || model.isRecording)
                 Button {
                     if discovery.running {
                         discovery.stop()
@@ -852,19 +946,19 @@ private struct SonyUsbDiscoveryView: View {
                 } label: {
                     Text(verbatim: "Abrir conexión USB")
                 }
-                .disabled(discovery.names.count != 1 || discovery.busy || discovery.sessionOpen)
+                .disabled(discovery.names.count != 1 || discovery.busy || discovery.sessionOpen || discovery.autoConnecting)
                 Button {
                     discovery.testCommunication()
                 } label: {
                     Text(verbatim: "Probar comunicación")
                 }
-                .disabled(!discovery.sessionOpen || discovery.busy || discovery.liveRunning)
+                .disabled(!discovery.sessionOpen || discovery.busy || discovery.liveRunning || discovery.autoConnecting)
                 Button {
                     discovery.requestPreview()
                 } label: {
                     Text(verbatim: discovery.nextPreviewStep)
                 }
-                .disabled(!discovery.sessionOpen || discovery.busy || discovery.liveRunning)
+                .disabled(!discovery.sessionOpen || discovery.busy || discovery.liveRunning || discovery.autoConnecting)
                 Button {
                     if discovery.liveRunning {
                         discovery.stopLive()
@@ -874,7 +968,7 @@ private struct SonyUsbDiscoveryView: View {
                 } label: {
                     Text(verbatim: discovery.liveRunning ? "Detener vídeo Sony" : "Iniciar vídeo Sony")
                 }
-                .disabled(!discovery.liveRunning && !discovery.canStartLive)
+                .disabled(discovery.autoConnecting || (!discovery.liveRunning && !discovery.canStartLive))
                 Button {
                     if discovery.mainSceneId != nil {
                         discovery.restoreSceneCamera()
@@ -886,7 +980,7 @@ private struct SonyUsbDiscoveryView: View {
                          ? "Usar Sony como cámara principal"
                          : "Volver a cámara de la escena")
                 }
-                .disabled(discovery.mainSceneId == nil && (!discovery.liveRunning || model.isLive || model.isRecording))
+                .disabled(model.isLive || model.isRecording || (discovery.mainSceneId == nil && (!discovery.liveRunning || discovery.autoConnecting)))
                 if discovery.mainSceneId != nil {
                     Text(verbatim: "Fotogramas enviados a Moblin: \(discovery.mainFrames)")
                         .monospacedDigit()
@@ -902,7 +996,7 @@ private struct SonyUsbDiscoveryView: View {
                         .scaledToFit()
                 }
             } footer: {
-                Text(verbatim: "Diagnóstico V6: inicia vídeo Sony, luego usa Sony como cámara principal y cierra este menú. La escena original se conserva. Si se detiene el vídeo, restaura la cámara manualmente. Vídeo USB sin audio Sony; integración experimental.")
+                Text(verbatim: "Diagnóstico V7: conecta Sony automáticamente o selecciona Sony USB en la escena. Ajustes experimentales: 20/30 FPS y 50/150 ms. El audio sigue siendo el del micrófono seleccionado.")
             }
         }
         .navigationTitle(Text(verbatim: "Sony USB"))

@@ -3159,6 +3159,10 @@ struct SettingsVideoSource {
         }
     }
 
+    var isSonyUSB: Bool {
+        cameraPosition == .external && externalCameraId == sonyUsbCameraId.uuidString
+    }
+
     func isCaptureDevice() -> Bool {
         switch cameraPosition {
         case .back:
@@ -3172,7 +3176,7 @@ struct SettingsVideoSource {
         case .front:
             true
         case .external:
-            true
+            !isSonyUSB
         default:
             false
         }
@@ -3185,7 +3189,7 @@ struct SettingsVideoSource {
         case .front:
             frontCameraId
         case .external:
-            externalCameraId
+            isSonyUSB ? nil : externalCameraId
         default:
             nil
         }

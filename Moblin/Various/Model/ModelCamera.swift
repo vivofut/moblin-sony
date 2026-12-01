@@ -57,6 +57,9 @@ class VideoSources: ObservableObject {
         cameras += back
         cameras += front
         cameras += external
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        cameras.append(Camera(id: sonyUsbCameraId.uuidString, name: "Sony USB"))
+        #endif
         cameras += rtmp
         cameras += srtla
         cameras += srtClient
@@ -107,6 +110,7 @@ class CameraState: ObservableObject {
     }
 }
 
+let sonyUsbCameraId = UUID(uuidString: "D8D53719-19DA-4B36-A06A-3BEB33AAE010")!
 let noneCameraName = String(localized: "None")
 let screenCaptureCameraName = String(localized: "Screen capture")
 let noneCameraId = UUID(uuidString: "00000000-feed-b1ac-cafe-000000000000")!
@@ -662,7 +666,9 @@ extension Model {
     }
 
     func cameraIdToSettingsCameraId(cameraId: CameraId) -> SettingsCameraId {
-        if let id = getSrtlaStream(idString: cameraId)?.id {
+        if cameraId == sonyUsbCameraId.uuidString {
+            .external(id: cameraId, name: "Sony USB")
+        } else if let id = getSrtlaStream(idString: cameraId)?.id {
             .srtla(id: id)
         } else if let id = getSrtClientStream(idString: cameraId)?.id {
             .srt(id: id)
@@ -698,7 +704,9 @@ extension Model {
     }
 
     func cameraIdToSettingsCameraId(cameraId: UUID) -> SettingsCameraId? {
-        if let id = getSrtlaStream(id: cameraId)?.id {
+        if cameraId == sonyUsbCameraId {
+            .external(id: cameraId.uuidString, name: "Sony USB")
+        } else if let id = getSrtlaStream(id: cameraId)?.id {
             .srtla(id: id)
         } else if let id = getSrtClientStream(id: cameraId)?.id {
             .srt(id: id)
@@ -931,7 +939,7 @@ extension Model {
         case let .front(id: id):
             getBuiltinCameraId(deviceUniqueId: id)
         case let .external(id: id, name: _):
-            getBuiltinCameraId(deviceUniqueId: id)
+            id == sonyUsbCameraId.uuidString ? sonyUsbCameraId : getBuiltinCameraId(deviceUniqueId: id)
         case .backDualLowEnergy:
             nil
         case .backTripleLowEnergy:

@@ -414,7 +414,8 @@ extension Model {
         streamOverlay.isFrontCameraSelected = false
         deactivateAllMediaPlayers()
         #if os(iOS) && !targetEnvironment(macCatalyst)
-        if sonyUsb.mainSceneId == scene.id {
+        if scene.videoSource.isSonyUSB {
+            sonyUsb.prepareScene(model: self, sceneId: scene.id)
             attachBufferedCamera(cameraId: SonyUsbDiscovery.sourceId, scene: scene, resolver: resolver)
             return
         }
@@ -789,7 +790,8 @@ extension Model {
         case .whep:
             activeBufferedVideoIds.contains(scene.videoSource.whepCameraId)
         case .external:
-            isExternalCameraConnected(cameraId: scene.videoSource.externalCameraId)
+            scene.videoSource.isSonyUSB ? activeBufferedVideoIds.contains(sonyUsbCameraId) :
+                isExternalCameraConnected(cameraId: scene.videoSource.externalCameraId)
         default:
             true
         }
