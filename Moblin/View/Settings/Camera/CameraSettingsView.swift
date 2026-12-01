@@ -364,7 +364,25 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
     private var bufferedRegistered = false
     private lazy var imageContext = CIContext(options: [.cacheIntermediates: false])
     @Published var bufferMilliseconds = 50
-    @Published var targetFPS = 30
+    @Published var targetFPS = 20
+    @Published private(set) var temporaryMisses = 0
+    @Published private(set) var longestGapMs = 0
+    @Published private(set) var averageProcessingMs = 0.0
+    private var lastFrameTime: Double?
+    private var windowGapMs = 0
+    private var windowProcessing = 0.0
+    private var lastPreviewTime = 0.0
+    private var previewVisible = false
+    private var pixelPool: CVPixelBufferPool?
+    private var pixelPoolWidth = 0
+    private var pixelPoolHeight = 0
+    private var cachedFormat: CMVideoFormatDescription?
+
+    func setPreviewVisible(_ visible: Bool) {
+        previewVisible = visible
+        if !visible { preview = nil }
+        lastPreviewTime = 0
+    }
     @Published private(set) var autoConnecting = false
     private var autoId = UUID()
     private var previousSource: SettingsCameraId?
@@ -710,10 +728,17 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
         liveFrames = 0
         liveWindowFrames = 0
         liveFailures = 0
+        temporaryMisses = 0
+        longestGapMs = 0
+        averageProcessingMs = 0
+        lastFrameTime = nil
+        windowGapMs = 0
+        windowProcessing = 0
+        lastPreviewTime = 0
         liveWindowStart = ProcessInfo.processInfo.systemUptime
         status = "Iniciando vídeo Sony…"
         registerMainBuffer()
-        recordDiagnostic("V7: inicio de vídeo Sony USB.")
+        recordDiagnostic("V8: inicio de vídeo Sony USB.")
         requestLiveFrame(liveId)
     }
 
@@ -795,18 +820,38 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
                 kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
                 kCVPixelBufferMetalCompatibilityKey as String: true,
             ]
+            if pixelPool == nil || pixelPoolWidth != width || pixelPoolHeight != height {
+                var pool: CVPixelBufferPool?
+                let poolAttributes = [kCVPixelBufferPoolMinimumBufferCountKey as String: 4]
+                var pixelAttributes = attributes
+                pixelAttributes[kCVPixelBufferWidthKey as String] = width
+                pixelAttributes[kCVPixelBufferHeightKey as String] = height
+                pixelAttributes[kCVPixelBufferPixelFormatTypeKey as String] = kCVPixelFormatType_32BGRA
+                guard CVPixelBufferPoolCreate(kCFAllocatorDefault, poolAttributes as CFDictionary,
+                                              pixelAttributes as CFDictionary, &pool) == kCVReturnSuccess,
+                      let pool
+                else { return }
+                pixelPool = pool
+                pixelPoolWidth = width
+                pixelPoolHeight = height
+                cachedFormat = nil
+            }
+            guard let pixelPool else { return }
             var pixelBuffer: CVPixelBuffer?
-            guard CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
-                                      attributes as CFDictionary, &pixelBuffer) == kCVReturnSuccess,
+            guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pixelPool, &pixelBuffer) == kCVReturnSuccess,
                   let pixelBuffer
             else { return }
             imageContext.render(CIImage(cgImage: cgImage), to: pixelBuffer)
-            var format: CMVideoFormatDescription?
-            guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault,
-                                                                imageBuffer: pixelBuffer,
-                                                                formatDescriptionOut: &format) == noErr,
-                  let format
-            else { return }
+            if cachedFormat == nil {
+                var format: CMVideoFormatDescription?
+                guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault,
+                                                                    imageBuffer: pixelBuffer,
+                                                                    formatDescriptionOut: &format) == noErr,
+                      let format
+                else { return }
+                cachedFormat = format
+            }
+            guard let format = cachedFormat else { return }
             var timing = CMSampleTimingInfo(
                 duration: .invalid,
                 presentationTimeStamp: currentPresentationTimeStamp()
@@ -852,17 +897,29 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
                 let code = bytes.count >= 8 ? UInt16(bytes[6]) | (UInt16(bytes[7]) << 8) : 0
                 let valid = failure == nil && bytes.count >= 12 && bytes[4] == 3 && bytes[5] == 0
                 var retryDelay = self.liveMinInterval
+                let processingStart = ProcessInfo.processInfo.systemUptime
                 if valid, code == 0x2001, let image = Self.decodePreview(data) {
-                    self.preview = image
+                    if self.previewVisible, processingStart - self.lastPreviewTime >= 0.1 {
+                        self.preview = image
+                        self.lastPreviewTime = processingStart
+                    }
+                    if let previous = self.lastFrameTime {
+                        self.windowGapMs = max(self.windowGapMs, Int((processingStart - previous) * 1000))
+                    }
+                    self.lastFrameTime = processingStart
                     self.liveFrames += 1
                     self.appendMainFrame(image)
                     self.liveWindowFrames += 1
                     self.liveFailures = 0
-                    self.status = "Vídeo Sony USB · \(Int(image.size.width)) × \(Int(image.size.height))"
+                    self.windowProcessing += (ProcessInfo.processInfo.systemUptime - processingStart) * 1000
+                    let message = "Vídeo Sony USB · \(Int(image.size.width)) × \(Int(image.size.height))"
+                    if self.status != message { self.status = message }
                 } else if valid, (code == 0x200F || code == 0x2019 || code == 0x2001) {
                     // Temporary no-frame / device-busy responses: retry at reduced frequency.
                     self.liveFailures += 1
-                    retryDelay = 0.15
+                    self.temporaryMisses += 1
+                    // A single temporary busy response should not introduce a 150 ms freeze.
+                    retryDelay = self.liveFailures <= 2 ? max(self.liveMinInterval, 0.05) : 0.15
                     if self.liveFailures >= 20 {
                         self.finishLive("Sin imagen después de 20 intentos; PTP \(String(format: "0x%04X", code)).")
                         return
@@ -875,8 +932,13 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
                 let elapsed = now - self.liveWindowStart
                 if elapsed >= 1 {
                     self.liveFPS = Double(self.liveWindowFrames) / elapsed
+                    self.longestGapMs = self.windowGapMs
+                    self.averageProcessingMs = self.liveWindowFrames > 0
+                        ? self.windowProcessing / Double(self.liveWindowFrames) : 0
                     self.liveWindowStart = now
                     self.liveWindowFrames = 0
+                    self.windowGapMs = 0
+                    self.windowProcessing = 0
                 }
                 self.scheduleLiveFrame(stream, after: max(0.01, retryDelay - (now - sentAt)))
             }
@@ -915,6 +977,7 @@ private struct SonyUsbDiscoveryView: View {
             Section {
                 Picker("FPS Sony", selection: $discovery.targetFPS) {
                     Text("20").tag(20)
+                    Text("25").tag(25)
                     Text("30").tag(30)
                 }
                 .disabled(discovery.liveRunning || discovery.busy || discovery.autoConnecting)
@@ -987,6 +1050,12 @@ private struct SonyUsbDiscoveryView: View {
                 }
                 Text(verbatim: String(format: "FPS recibidos: %.1f · Fotogramas: %d", discovery.liveFPS, discovery.liveFrames))
                     .monospacedDigit()
+                Text(verbatim: "Pausa máxima entre imágenes: \(discovery.longestGapMs) ms")
+                    .font(.footnote)
+                Text(verbatim: "Respuestas temporales sin imagen: \(discovery.temporaryMisses)")
+                    .font(.footnote)
+                Text(verbatim: String(format: "Procesamiento medio: %.1f ms", discovery.averageProcessingMs))
+                    .font(.footnote)
                 Text(verbatim: discovery.status)
                 Text(verbatim: "Último diagnóstico: \(discovery.lastDiagnostic)")
                     .font(.footnote)
@@ -996,11 +1065,15 @@ private struct SonyUsbDiscoveryView: View {
                         .scaledToFit()
                 }
             } footer: {
-                Text(verbatim: "Diagnóstico V7: conecta Sony automáticamente o selecciona Sony USB en la escena. Ajustes experimentales: 20/30 FPS y 50/150 ms. El audio sigue siendo el del micrófono seleccionado.")
+                Text(verbatim: "Diagnóstico V8: procesamiento optimizado y medición de pausas. Configuración inicial: 20 FPS y 50 ms; 25/30 FPS experimentales. La vista del menú se actualiza a 10 FPS para reducir carga; la cámara principal no tiene ese límite.")
             }
         }
         .navigationTitle(Text(verbatim: "Sony USB"))
+        .onAppear {
+            discovery.setPreviewVisible(true)
+        }
         .onDisappear {
+            discovery.setPreviewVisible(false)
             if discovery.mainSceneId == nil {
                 discovery.stop()
             }
