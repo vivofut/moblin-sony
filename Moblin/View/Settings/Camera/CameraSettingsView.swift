@@ -1,3 +1,4 @@
+import AVFoundation
 import PhotosUI
 import SwiftUI
 #if os(iOS) && !targetEnvironment(macCatalyst)
@@ -270,6 +271,12 @@ struct CameraSettingsView: View {
                     Text(verbatim: "Sony USB (prueba)")
                 }
                 .disabled(model.isLive || model.isRecording)
+                NavigationLink {
+                    SonyHDMIDiagnosticView()
+                } label: {
+                    Text(verbatim: "Sony HDMI (diagnóstico V10)")
+                }
+                .disabled(model.isLive || model.isRecording)
             }
             #endif
             if stream !== fallbackStream {
@@ -365,12 +372,6 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
     private lazy var imageContext = CIContext(options: [.cacheIntermediates: false])
     @Published var bufferMilliseconds = 50
     @Published var targetFPS = 25
-    // Native by default; optional scaling never changes Sony's capture resolution.
-    @Published var outputHeight = 0
-    @Published private(set) var nativeSize = "—"
-    @Published private(set) var deliveredSize = "—"
-    @Published private(set) var sonyCapabilitiesHex = ""
-    @Published private(set) var lastJPEGBytes = 0
     // Fixed mode is the proven V8 path. Adaptive mode is opt-in and resets at every start.
     @Published var adaptiveFPS = false
     @Published private(set) var effectiveTargetFPS = 25
@@ -591,9 +592,6 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
         busy = false
         sessionOpen = false
         previewStep = 0
-        sonyCapabilitiesHex = ""
-        nativeSize = "—"
-        deliveredSize = "—"
         nextPreviewStep = previewSteps[0].2
         preview = nil
         if let camera {
@@ -724,11 +722,6 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
                     if self.autoConnecting { self.cancelAutomaticConnection(result) }
                     return
                 }
-                if step.0 == 0x9202 {
-                    // Preserve the camera's returned capability payload for offline analysis.
-                    // No new USB command or setting is sent to the camera.
-                    self.sonyCapabilitiesHex = data.prefix(2048).map { String(format: "%02X", $0) }.joined(separator: " ")
-                }
                 if !isFrame {
                     self.previewStep = index + 1
                     self.nextPreviewStep = self.previewSteps[self.previewStep].2
@@ -781,9 +774,6 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
         liveFPS = 0
         liveFrames = 0
         mainFrames = 0
-        nativeSize = "—"
-        deliveredSize = "—"
-        lastJPEGBytes = 0
         effectiveTargetFPS = adaptiveFPS ? 25 : targetFPS
         windowMisses = 0
         cleanWindows = 0
@@ -800,7 +790,7 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
         liveWindowStart = ProcessInfo.processInfo.systemUptime
         status = "Iniciando vídeo Sony…"
         registerMainBuffer()
-        recordDiagnostic("V10: inicio de vídeo Sony USB · \(adaptiveFPS ? "adaptativo" : "fijo") · \(effectiveTargetFPS) FPS.")
+        recordDiagnostic("V9: inicio de vídeo Sony USB · \(adaptiveFPS ? "adaptativo" : "fijo") · \(effectiveTargetFPS) FPS.")
         requestLiveFrame(liveId)
     }
 
@@ -875,30 +865,9 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
             return
         }
         autoreleasepool {
-            let sourceWidth = cgImage.width
-            let sourceHeight = cgImage.height
-            guard sourceWidth > 0, sourceHeight > 0, sourceWidth <= 8192, sourceHeight <= 8192 else { return }
-            var frame = CIImage(cgImage: cgImage)
-            var width = sourceWidth
-            var height = sourceHeight
-            if outputHeight > sourceHeight, outputHeight <= 1080 {
-                let scale = Double(outputHeight) / Double(sourceHeight)
-                let scaledWidth = Int((Double(sourceWidth) * scale / 2).rounded()) * 2
-                if scaledWidth > 0, scaledWidth <= 4096,
-                   let filter = CIFilter(name: "CILanczosScaleTransform") {
-                    filter.setValue(frame, forKey: kCIInputImageKey)
-                    filter.setValue(scale, forKey: kCIInputScaleKey)
-                    filter.setValue(Double(scaledWidth) / (Double(sourceWidth) * scale),
-                                    forKey: kCIInputAspectRatioKey)
-                    if let scaled = filter.outputImage {
-                        width = scaledWidth
-                        height = outputHeight
-                        frame = scaled.transformed(by: CGAffineTransform(translationX: -scaled.extent.minX,
-                                                                          y: -scaled.extent.minY))
-                            .cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
-                    }
-                }
-            }
+            let width = cgImage.width
+            let height = cgImage.height
+            guard width > 0, height > 0, width <= 8192, height <= 8192 else { return }
             let attributes: [String: Any] = [
                 kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
                 kCVPixelBufferMetalCompatibilityKey as String: true,
@@ -924,7 +893,7 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
             guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pixelPool, &pixelBuffer) == kCVReturnSuccess,
                   let pixelBuffer
             else { return }
-            imageContext.render(frame, to: pixelBuffer)
+            imageContext.render(CIImage(cgImage: cgImage), to: pixelBuffer)
             if cachedFormat == nil {
                 var format: CMVideoFormatDescription?
                 guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault,
@@ -951,8 +920,6 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
             else { return }
             media.appendBufferedVideoSampleBuffer(cameraId: Self.sourceId, sampleBuffer: sampleBuffer)
             mainFrames += 1
-            let size = "\(width) × \(height)"
-            if deliveredSize != size { deliveredSize = size }
         }
     }
 
@@ -997,10 +964,7 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
                     self.liveWindowFrames += 1
                     self.liveFailures = 0
                     self.windowProcessing += (ProcessInfo.processInfo.systemUptime - processingStart) * 1000
-                    let size = "\(image.cgImage?.width ?? Int(image.size.width)) × \(image.cgImage?.height ?? Int(image.size.height))"
-                    if self.nativeSize != size { self.nativeSize = size }
-                    self.lastJPEGBytes = data.count
-                    let message = "Vídeo Sony USB · \(size)"
+                    let message = "Vídeo Sony USB · \(Int(image.size.width)) × \(Int(image.size.height))"
                     if self.status != message { self.status = message }
                 } else if valid, (code == 0x200F || code == 0x2019 || code == 0x2001) {
                     // Temporary no-frame / device-busy responses: retry at reduced frequency.
@@ -1059,6 +1023,84 @@ final class SonyUsbDiscovery: NSObject, ObservableObject, @preconcurrency ICDevi
     nonisolated func cameraDevice(_ camera: ICCameraDevice, didReceivePTPEvent eventData: Data) {}
 }
 
+private struct SonyHDMIDiagnosticView: View {
+    @EnvironmentObject private var model: Model
+    @State private var devices: [AVCaptureDevice] = []
+    @State private var scanned = false
+    @State private var message = ""
+
+    private func scan() {
+        if #available(iOS 17.0, *) {
+            devices = AVCaptureDevice.DiscoverySession(
+                deviceTypes: [.external],
+                mediaType: .video,
+                position: .unspecified
+            ).devices
+        } else {
+            devices = []
+        }
+        scanned = true
+        message = ""
+    }
+
+    private func formats(_ device: AVCaptureDevice) -> [String] {
+        let entries = device.formats.flatMap { format in
+            let dimensions = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
+            return format.videoSupportedFrameRateRanges.map { range in
+                "\(dimensions.width) × \(dimensions.height) · \(String(format: "%.2f", range.minFrameRate))–\(String(format: "%.2f", range.maxFrameRate)) FPS"
+            }
+        }
+        return Array(Set(entries)).sorted()
+    }
+
+    private func select(_ device: AVCaptureDevice) {
+        guard !model.isLive, !model.isRecording, let scene = model.getSelectedScene() else {
+            message = "Selecciona una escena y detén la transmisión o grabación."
+            return
+        }
+        model.sonyUsb.stop()
+        model.sceneSetCamera(scene: scene,
+                             settingsCameraId: .external(id: device.uniqueID, name: device.localizedName))
+        message = "Fuente seleccionada. Cierra el menú y comprueba la imagen; el formato anunciado no garantiza el FPS real."
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Text(verbatim: "Conecta Sony por HDMI a la capturadora y esta al USB-C del iPhone. No conectes el cable PC remoto de Sony.")
+                Button("Buscar capturadoras HDMI") {
+                    scan()
+                }
+                if scanned {
+                    Text(verbatim: "Dispositivos de vídeo externos detectados: \(devices.count)")
+                    if devices.isEmpty {
+                        Text(verbatim: "iOS no expone ninguna capturadora a AVFoundation. No hay señal HDMI disponible por esta vía.")
+                    }
+                }
+            } footer: {
+                Text(verbatim: "Diagnóstico V10. Usa la interfaz oficial de cámaras externas. La detección no garantiza compatibilidad ni recepción de vídeo.")
+            }
+            ForEach(devices, id: \.uniqueID) { device in
+                Section {
+                    Text(verbatim: device.localizedName)
+                    ForEach(formats(device), id: \.self) { entry in
+                        Text(verbatim: entry)
+                    }
+                    Button("Probar como cámara de la escena") {
+                        select(device)
+                    }
+                    .disabled(model.isLive || model.isRecording)
+                }
+            }
+            if !message.isEmpty {
+                Text(verbatim: message)
+            }
+        }
+        .navigationTitle(Text(verbatim: "Sony HDMI"))
+        .onAppear { scan() }
+    }
+}
+
 private struct SonyUsbDiscoveryView: View {
     @EnvironmentObject private var model: Model
     @ObservedObject var discovery: SonyUsbDiscovery
@@ -1074,12 +1116,6 @@ private struct SonyUsbDiscoveryView: View {
                     Text("30").tag(30)
                 }
                 .disabled(discovery.adaptiveFPS || discovery.liveRunning || discovery.busy || discovery.autoConnecting)
-                Picker("Escalado Sony (experimental)", selection: $discovery.outputHeight) {
-                    Text("Nativo (sin escalado)").tag(0)
-                    Text("720p · Lanczos").tag(720)
-                    Text("1080p · Lanczos").tag(1080)
-                }
-                .disabled(discovery.liveRunning || discovery.busy || discovery.autoConnecting)
                 Picker("Búfer Sony", selection: $discovery.bufferMilliseconds) {
                     Text("50 ms").tag(50)
                     Text("150 ms").tag(150)
@@ -1159,17 +1195,6 @@ private struct SonyUsbDiscoveryView: View {
                     .font(.footnote)
                 Text(verbatim: String(format: "Procesamiento medio: %.1f ms", discovery.averageProcessingMs))
                     .font(.footnote)
-                Text(verbatim: "Resolución nativa: \(discovery.nativeSize)")
-                Text(verbatim: "Resolución entregada a Moblin: \(discovery.deliveredSize)")
-                Text(verbatim: "Datos del último fotograma USB: \(discovery.lastJPEGBytes) bytes")
-                    .font(.footnote)
-                if !discovery.sonyCapabilitiesHex.isEmpty {
-                    DisclosureGroup("Capacidades Sony (PTP, solo lectura)") {
-                        Text(verbatim: discovery.sonyCapabilitiesHex)
-                            .font(.system(.caption2, design: .monospaced))
-                            .textSelection(.enabled)
-                    }
-                }
                 Text(verbatim: discovery.status)
                 Text(verbatim: "Último diagnóstico: \(discovery.lastDiagnostic)")
                     .font(.footnote)
@@ -1179,7 +1204,7 @@ private struct SonyUsbDiscoveryView: View {
                         .scaledToFit()
                 }
             } footer: {
-                Text(verbatim: "Diagnóstico V10: resolución nativa por defecto. Escalado Lanczos opcional a 720p/1080p (no aumenta el detalle nativo). FPS fijos o adaptativos como V9. Capacidades PTP de solo lectura.")
+                Text(verbatim: "Diagnóstico V9: modo fijo inicial de 25 FPS y 50 ms (configuración V8 probada). Modo adaptativo experimental de 20 a 30 FPS, desactivado por defecto. La vista del menú se actualiza a 10 FPS; la cámara principal no tiene ese límite.")
             }
         }
         .navigationTitle(Text(verbatim: "Sony USB"))
