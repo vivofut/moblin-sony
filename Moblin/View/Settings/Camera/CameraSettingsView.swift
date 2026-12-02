@@ -1067,7 +1067,7 @@ private struct SonyHDMIDiagnosticView: View {
     var body: some View {
         Form {
             Section {
-                Text(verbatim: "Conecta Sony por HDMI a la capturadora y esta al USB-C del iPhone. No conectes el cable PC remoto de Sony.")
+                Text(verbatim: "Conecta Sony por HDMI a la capturadora y esta al USB-C del iPhone. No conectes el cable PC remoto de Sony. Prueba una sola capturadora cada vez.")
                 Button("Buscar capturadoras HDMI") {
                     scan()
                 }
